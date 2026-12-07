@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
@@ -203,61 +202,134 @@ func TestListRecordings_Success(t *testing.T) {
 	assert.Equal(t, exportURI, got[0].DriveDestination.ExportURI)
 }
 
-func TestListTranscriptEntries_Success(t *testing.T) {
-	now := time.Now().UTC()
-	entries := []transcriptEntry{
-		{
-			Name:      "conferenceRecords/rec1/transcripts/t1/entries/e1",
-			Text:      "Hello world",
-			StartTime: now,
-			EndTime:   now.Add(2 * time.Second),
-		},
-	}
-	entries[0].ParticipantDevice.DisplayName = "Alice"
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Contains(t, r.URL.Path, "/entries")
-		w.WriteHeader(http.StatusOK)
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"transcriptEntries": entries,
-		}))
-	}))
-	defer server.Close()
-
+// withMeetServer points the Meet client at a test server for the rest of the test.
+func withMeetServer(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	origURL := googleMeetURL
 	origClient := httpClient
 	googleMeetURL = server.URL + "/v2"
 	httpClient = server.Client()
-	defer func() { googleMeetURL = origURL; httpClient = origClient }()
+	t.Cleanup(func() {
+		googleMeetURL = origURL
+		httpClient = origClient
+		server.Close()
+	})
+}
+
+func TestListTranscriptEntries_Success(t *testing.T) {
+	// Shaped like Meet API v2's ListTranscriptEntriesResponse: the speaker is a participant
+	// resource name, with no display name on the entry.
+	withMeetServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v2/conferenceRecords/rec1/transcripts/t1/entries", r.URL.Path)
+		_, _ = w.Write([]byte(`{"transcriptEntries": [{
+			"name": "conferenceRecords/rec1/transcripts/t1/entries/e1",
+			"participant": "conferenceRecords/rec1/participants/p1",
+			"text": "Hello world",
+			"languageCode": "en-US",
+			"startTime": "2026-01-15T09:30:05Z",
+			"endTime": "2026-01-15T09:30:07Z"
+		}]}`))
+	})
 
 	p := &Plugin{}
 	got, err := p.listTranscriptEntries(newTestToken(), "conferenceRecords/rec1/transcripts/t1")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	assert.Equal(t, "Alice", got[0].ParticipantDevice.DisplayName)
+	assert.Equal(t, "conferenceRecords/rec1/participants/p1", got[0].Participant)
 	assert.Equal(t, "Hello world", got[0].Text)
+	assert.Equal(t, time.Date(2026, 1, 15, 9, 30, 5, 0, time.UTC), got[0].StartTime)
+}
+
+func TestListParticipants_DisplayNameByKindAcrossPages(t *testing.T) {
+	// Meet API v2 sets exactly one of signedinUser, anonymousUser and phoneUser.
+	withMeetServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v2/conferenceRecords/rec1/participants", r.URL.Path)
+		if r.URL.Query().Get("pageToken") == "" {
+			_, _ = w.Write([]byte(`{"participants": [
+				{"name": "conferenceRecords/rec1/participants/signedin", "earliestStartTime": "2026-01-15T09:30:00Z", "signedinUser": {"user": "users/123", "displayName": "Alice Example"}},
+				{"name": "conferenceRecords/rec1/participants/anon", "anonymousUser": {"displayName": "Guest Visitor"}}
+			], "nextPageToken": "page2"}`))
+			return
+		}
+		assert.Equal(t, "page2", r.URL.Query().Get("pageToken"))
+		_, _ = w.Write([]byte(`{"participants": [
+			{"name": "conferenceRecords/rec1/participants/phone", "phoneUser": {"displayName": "+1 555-***-**12"}},
+			{"name": "conferenceRecords/rec1/participants/unnamed", "signedinUser": {"user": "users/456"}}
+		]}`))
+	})
+
+	p := &Plugin{}
+	got, err := p.listParticipants(newTestToken(), "conferenceRecords/rec1")
+	require.NoError(t, err)
+	names := map[string]string{}
+	for i := range got {
+		names[got[i].Name] = got[i].displayName()
+	}
+	assert.Equal(t, map[string]string{
+		"conferenceRecords/rec1/participants/signedin": "Alice Example",
+		"conferenceRecords/rec1/participants/anon":     "Guest Visitor",
+		"conferenceRecords/rec1/participants/phone":    "+1 555-***-**12",
+		"conferenceRecords/rec1/participants/unnamed":  "",
+	}, names)
+}
+
+func TestIsTransientMeetError(t *testing.T) {
+	for status, want := range map[int]bool{
+		http.StatusNotFound:            false,
+		http.StatusForbidden:           false,
+		http.StatusBadRequest:          false,
+		http.StatusRequestTimeout:      true,
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusServiceUnavailable:  true,
+	} {
+		withMeetServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		_, err := (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
+		require.Error(t, err)
+		assert.Equal(t, want, isTransientMeetError(err), "status %d", status)
+	}
+
+	withMeetServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+	})
+	_, err := (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
+	assert.False(t, isTransientMeetError(err))
+
+	origClient := httpClient
+	origURL := googleMeetURL
+	t.Cleanup(func() { httpClient = origClient; googleMeetURL = origURL })
+	server := httptest.NewServer(http.NotFoundHandler())
+	googleMeetURL = server.URL + "/v2"
+	httpClient = server.Client()
+	server.Close()
+	_, err = (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
+	require.Error(t, err)
+	assert.True(t, isTransientMeetError(err), "a request that never got a response is temporary")
 }
 
 func TestBuildTranscriptText(t *testing.T) {
 	ts := time.Date(2024, 1, 15, 9, 30, 5, 0, time.UTC)
 	entries := []transcriptEntry{
-		{Text: "Hello", StartTime: ts, EndTime: ts.Add(3 * time.Second)},
-		{Text: "How are you?", StartTime: ts.Add(5 * time.Second), EndTime: ts.Add(8 * time.Second)},
-		{Text: "", StartTime: ts.Add(10 * time.Second)}, // blank — should be skipped
+		{Participant: "conferenceRecords/rec1/participants/alice", Text: "Hello", StartTime: ts, EndTime: ts.Add(3 * time.Second)},
+		{Participant: "conferenceRecords/rec1/participants/bob", Text: "How are you?", StartTime: ts.Add(5 * time.Second), EndTime: ts.Add(8 * time.Second)},
+		{Participant: "conferenceRecords/rec1/participants/carol", Text: "", StartTime: ts.Add(10 * time.Second)}, // blank — should be skipped
+		{Participant: "conferenceRecords/rec1/participants/unknown", Text: "Anyone there?", StartTime: ts.Add(15 * time.Second), EndTime: ts.Add(17 * time.Second)},
 	}
-	entries[0].ParticipantDevice.DisplayName = "Alice"
-	entries[1].ParticipantDevice.DisplayName = "Bob"
+	speakers := map[string]string{
+		"conferenceRecords/rec1/participants/alice":   "Alice",
+		"conferenceRecords/rec1/participants/bob":     "Bob",
+		"conferenceRecords/rec1/participants/unknown": "",
+	}
 
-	result := buildTranscriptText(entries)
+	result := buildTranscriptText(entries, speakers)
 
 	// Must be valid WebVTT (the mattermost-ai plugin parses it with astisub.ReadFromWebVTT).
-	assert.True(t, strings.HasPrefix(result, "WEBVTT\n"), "output must start with WEBVTT header")
-	assert.Contains(t, result, "09:30:05.000 --> 09:30:08.000")
-	assert.Contains(t, result, "Alice: Hello")
-	assert.Contains(t, result, "09:30:10.000 --> 09:30:13.000")
-	assert.Contains(t, result, "Bob: How are you?")
-	// Blank entry must be omitted.
-	assert.NotContains(t, result, "09:30:15")
+	assert.Equal(t, "WEBVTT\n\n"+
+		"09:30:05.000 --> 09:30:08.000\nAlice: Hello\n\n"+
+		"09:30:10.000 --> 09:30:13.000\nBob: How are you?\n\n"+
+		"09:30:20.000 --> 09:30:22.000\nAnyone there?\n\n", result)
 }
 
 func TestMeetGet_InsufficientScopes(t *testing.T) {
