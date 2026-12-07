@@ -34,17 +34,30 @@
       },
       "response": "ListConferenceRecordsResponse"
     },
-    "meet.conferenceRecords.participants.get": {
+    "meet.conferenceRecords.participants.list": {
       "httpMethod": "GET",
-      "path": "/v2/conferenceRecords/{conferenceRecordsId}/participants/{participantsId}",
+      "path": "/v2/conferenceRecords/{conferenceRecordsId}/participants",
       "parameters": {
-        "name": {
+        "pageSize": {
+          "type": "integer",
+          "location": "query",
+          "format": "int32"
+        },
+        "pageToken": {
+          "type": "string",
+          "location": "query"
+        },
+        "filter": {
+          "type": "string",
+          "location": "query"
+        },
+        "parent": {
           "type": "string",
           "location": "path",
           "required": true
         }
       },
-      "response": "Participant"
+      "response": "ListParticipantsResponse"
     },
     "meet.conferenceRecords.recordings.list": {
       "httpMethod": "GET",
@@ -219,6 +232,21 @@
         },
         "nextPageToken": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ListParticipantsResponse": {
+      "type": "object",
+      "properties": {
+        "nextPageToken": {
+          "type": "string"
+        },
+        "participants": {
+          "type": "array",
+          "items": {
+            "$ref": "Participant"
+          }
         }
       },
       "additionalProperties": false

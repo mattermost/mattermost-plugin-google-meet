@@ -297,7 +297,7 @@ func TestPostTranscriptSkipsLinkAttachmentWithoutExportURI(t *testing.T) {
 	p := &Plugin{botID: "bot1"}
 	p.SetAPI(api)
 
-	err := p.postTranscript(&kvstore.OAuth2Token{}, p.newParticipantNames(&kvstore.OAuth2Token{}), "chan1", "root1", &meetTranscript{
+	err := p.postTranscript(&kvstore.OAuth2Token{}, p.newParticipantNames(&kvstore.OAuth2Token{}, "conferenceRecords/rec1"), "chan1", "root1", &meetTranscript{
 		Name:  "transcripts/tr1",
 		State: meetStateFileGenerated,
 	})
@@ -313,7 +313,7 @@ func TestPostTranscriptIncludesAttachmentFallback(t *testing.T) {
 	p := &Plugin{botID: "bot1"}
 	p.SetAPI(api)
 
-	err := p.postTranscript(&kvstore.OAuth2Token{}, p.newParticipantNames(&kvstore.OAuth2Token{}), "chan1", "root1", &meetTranscript{
+	err := p.postTranscript(&kvstore.OAuth2Token{}, p.newParticipantNames(&kvstore.OAuth2Token{}, "conferenceRecords/rec1"), "chan1", "root1", &meetTranscript{
 		Name:  "transcripts/tr1",
 		State: meetStateFileGenerated,
 		DocsDestination: &docsDestination{
@@ -328,9 +328,64 @@ func TestPostTranscriptIncludesAttachmentFallback(t *testing.T) {
 	assert.Contains(t, attachments[0].Fallback, docURL)
 }
 
-func TestPollConferenceArtifactsNamesTranscriptSpeakersFetchingEachParticipantOnce(t *testing.T) {
-	// Two transcripts of one conference. Alice and Bob speak in both, the lookup of the phone
-	// participant fails, one entry has no participant and carol's only entry is blank.
+const (
+	speakerTestEntries = `{"transcriptEntries": [
+			{"name": "conferenceRecords/rec1/transcripts/t1/entries/1", "participant": "conferenceRecords/rec1/participants/alice", "text": "Welcome, everyone.", "startTime": "2026-01-15T09:30:00Z", "endTime": "2026-01-15T09:30:04Z"}
+		]}`
+	speakerTestParticipants = `{"participants": [
+			{"name": "conferenceRecords/rec1/participants/alice", "signedinUser": {"user": "users/1", "displayName": "Alice Example"}}
+		]}`
+)
+
+// speakerTestServer serves one conference with a single transcript by alice. The participant list
+// is answered by participants, which may fail, and every request for it is counted.
+func speakerTestServer(t *testing.T, participants func(w http.ResponseWriter, call int)) *int {
+	t.Helper()
+	lists := map[string]string{
+		"/v2/conferenceRecords/rec1/recordings":             `{}`,
+		"/v2/conferenceRecords/rec1/smartNotes":             `{}`,
+		"/v2/conferenceRecords/rec1/transcripts":            `{"transcripts": [{"name": "conferenceRecords/rec1/transcripts/t1", "state": "FILE_GENERATED"}]}`,
+		"/v2/conferenceRecords/rec1/transcripts/t1/entries": speakerTestEntries,
+	}
+	var mu sync.Mutex
+	calls := 0
+	withMeetServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if body, ok := lists[r.URL.Path]; ok {
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		assert.Equal(t, "/v2/conferenceRecords/rec1/participants", r.URL.Path)
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		participants(w, call)
+	})
+	return &calls
+}
+
+func speakerTestPoll(t *testing.T) (*Plugin, *mockPluginAPI, *mockKVStore) {
+	t.Helper()
+	api := &mockPluginAPI{captureAllPosts: true}
+	kv := newMockKVStore()
+	require.NoError(t, kv.StoreConferencePostState("conferenceRecords/rec1", &kvstore.ConferencePostState{
+		MeetingPostID: "root1",
+		ThreadRootID:  "root1",
+		ChannelID:     "chan1",
+	}))
+	return pollTestPlugin(t, api, kv), api, kv
+}
+
+func postedTranscripts(t *testing.T, kv *mockKVStore) []string {
+	t.Helper()
+	state, err := kv.GetConferencePostState("conferenceRecords/rec1")
+	require.NoError(t, err)
+	return state.PostedTranscriptIDs
+}
+
+func TestPollConferenceArtifactsNamesTranscriptSpeakersListingParticipantsOnce(t *testing.T) {
+	// Two transcripts of one conference. Alice and Bob speak in both and are listed; the phone
+	// participant is not listed; one entry has no participant and carol's only entry is blank.
 	lists := map[string]string{
 		"/v2/conferenceRecords/rec1/recordings": `{}`,
 		"/v2/conferenceRecords/rec1/smartNotes": `{}`,
@@ -350,39 +405,27 @@ func TestPollConferenceArtifactsNamesTranscriptSpeakersFetchingEachParticipantOn
 			{"name": "conferenceRecords/rec1/transcripts/t2/entries/1", "participant": "conferenceRecords/rec1/participants/bob", "text": "Round two.", "startTime": "2026-01-15T10:00:00Z", "endTime": "2026-01-15T10:00:04Z"},
 			{"name": "conferenceRecords/rec1/transcripts/t2/entries/2", "participant": "conferenceRecords/rec1/participants/phone", "text": "Still here.", "startTime": "2026-01-15T10:00:05Z", "endTime": "2026-01-15T10:00:09Z"}
 		]}`,
-	}
-	participants := map[string]string{
-		"/v2/conferenceRecords/rec1/participants/alice": `{"name": "conferenceRecords/rec1/participants/alice", "signedinUser": {"user": "users/1", "displayName": "Alice Example"}}`,
-		"/v2/conferenceRecords/rec1/participants/bob":   `{"name": "conferenceRecords/rec1/participants/bob", "anonymousUser": {"displayName": "Bob Guest"}}`,
+		"/v2/conferenceRecords/rec1/participants": `{"participants": [
+			{"name": "conferenceRecords/rec1/participants/alice", "signedinUser": {"user": "users/1", "displayName": "Alice Example"}},
+			{"name": "conferenceRecords/rec1/participants/bob", "anonymousUser": {"displayName": "Bob Guest"}}
+		]}`,
 	}
 	// Every request other than the artifact lists is counted, so a repeated or stray lookup shows up.
 	var mu sync.Mutex
 	lookups := map[string]int{}
 	withMeetServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if body, ok := lists[r.URL.Path]; ok {
-			_, _ = w.Write([]byte(body))
-			return
-		}
 		mu.Lock()
 		lookups[r.URL.Path]++
 		mu.Unlock()
-		if body, ok := participants[r.URL.Path]; ok {
-			_, _ = w.Write([]byte(body))
+		body, ok := lists[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error": {"code": 500, "message": "backend error", "status": "INTERNAL"}}`))
+		_, _ = w.Write([]byte(body))
 	})
 
-	api := &mockPluginAPI{captureAllPosts: true}
-	kv := newMockKVStore()
-	require.NoError(t, kv.StoreConferencePostState("conferenceRecords/rec1", &kvstore.ConferencePostState{
-		MeetingPostID: "root1",
-		ThreadRootID:  "root1",
-		ChannelID:     "chan1",
-	}))
-	p := pollTestPlugin(t, api, kv)
-
+	p, api, kv := speakerTestPoll(t)
 	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 
 	require.Len(t, api.uploads, 2)
@@ -404,12 +447,67 @@ func TestPollConferenceArtifactsNamesTranscriptSpeakersFetchingEachParticipantOn
 		require.Len(t, post.FileIds, 1)
 		assert.Equal(t, []any{map[string]any{"file_id": post.FileIds[0]}}, post.GetProp("captions"))
 	}
+	assert.ElementsMatch(t, []string{"conferenceRecords/rec1/transcripts/t1", "conferenceRecords/rec1/transcripts/t2"}, postedTranscripts(t, kv))
 
-	// One lookup per speaking participant across both transcripts, including the one that failed;
-	// none for the entry without a participant or for carol's blank entry.
-	assert.Equal(t, map[string]int{
-		"/v2/conferenceRecords/rec1/participants/alice": 1,
-		"/v2/conferenceRecords/rec1/participants/bob":   1,
-		"/v2/conferenceRecords/rec1/participants/phone": 1,
-	}, lookups)
+	// One participant list for the whole conference, not one request per speaker or transcript.
+	assert.Equal(t, 1, lookups["/v2/conferenceRecords/rec1/participants"])
+	assert.Equal(t, 1, lookups["/v2/conferenceRecords/rec1/transcripts/t1/entries"])
+}
+
+func TestPollConferenceArtifactsRetriesTranscriptWhenParticipantListFailsTemporarily(t *testing.T) {
+	for name, status := range map[string]int{"rate limited": http.StatusTooManyRequests, "server error": http.StatusServiceUnavailable} {
+		t.Run(name, func(t *testing.T) {
+			calls := speakerTestServer(t, func(w http.ResponseWriter, call int) {
+				if call == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				_, _ = w.Write([]byte(speakerTestParticipants))
+			})
+			p, api, kv := speakerTestPoll(t)
+
+			p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+			assert.Empty(t, api.allPosts, "the transcript must wait for the speakers' names")
+			assert.Empty(t, postedTranscripts(t, kv), "the transcript must not be marked as posted")
+
+			p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+			require.Len(t, api.uploads, 1)
+			assert.Contains(t, string(api.uploads[0]), "Alice Example: Welcome, everyone.")
+			assert.Equal(t, []string{"conferenceRecords/rec1/transcripts/t1"}, postedTranscripts(t, kv))
+			assert.Equal(t, 2, *calls)
+		})
+	}
+}
+
+func TestPollConferenceArtifactsPostsTranscriptWithoutNamesWhenParticipantListFailsPermanently(t *testing.T) {
+	for name, status := range map[string]int{"not found": http.StatusNotFound, "forbidden": http.StatusForbidden} {
+		t.Run(name, func(t *testing.T) {
+			calls := speakerTestServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(status) })
+			p, api, kv := speakerTestPoll(t)
+
+			p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+
+			require.Len(t, api.uploads, 1)
+			assert.Equal(t, "WEBVTT\n\n09:30:00.000 --> 09:30:04.000\nWelcome, everyone.\n\n", string(api.uploads[0]))
+			assert.Equal(t, []string{"conferenceRecords/rec1/transcripts/t1"}, postedTranscripts(t, kv))
+			assert.Equal(t, 1, *calls)
+		})
+	}
+}
+
+func TestPollConferenceArtifactsPostsTranscriptWithoutNamesAfterRepeatedTemporaryFailures(t *testing.T) {
+	calls := speakerTestServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusInternalServerError) })
+	p, api, kv := speakerTestPoll(t)
+
+	for cycle := 1; cycle < maxSpeakerLookupAttempts; cycle++ {
+		p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+		assert.Empty(t, api.allPosts, "cycle %d", cycle)
+		assert.Empty(t, postedTranscripts(t, kv), "cycle %d", cycle)
+	}
+
+	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+	require.Len(t, api.uploads, 1)
+	assert.Equal(t, "WEBVTT\n\n09:30:00.000 --> 09:30:04.000\nWelcome, everyone.\n\n", string(api.uploads[0]))
+	assert.Equal(t, []string{"conferenceRecords/rec1/transcripts/t1"}, postedTranscripts(t, kv))
+	assert.Equal(t, maxSpeakerLookupAttempts, *calls)
 }

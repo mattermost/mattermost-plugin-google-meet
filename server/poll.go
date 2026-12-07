@@ -687,7 +687,7 @@ func (p *Plugin) pollConferenceArtifacts(store kvstore.KVStore, token *kvstore.O
 	if err != nil {
 		p.API.LogWarn("Failed to list transcripts", "conference", confName, "error", err.Error())
 	}
-	speakers := p.newParticipantNames(token)
+	speakers := p.newParticipantNames(token, confName)
 	for i := range transcripts {
 		tr := &transcripts[i]
 		if tr.State != meetStateFileGenerated {

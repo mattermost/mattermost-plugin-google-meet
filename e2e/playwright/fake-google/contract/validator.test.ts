@@ -19,7 +19,7 @@ test('matches the Meet and Calendar routes the plugin calls to their documented 
         ['GET', '/v2/spaces/abc-mnop-xyz', 'meet.spaces.get'],
         ['GET', '/v2/conferenceRecords', 'meet.conferenceRecords.list'],
         ['GET', '/v2/conferenceRecords/rec1', 'meet.conferenceRecords.get'],
-        ['GET', '/v2/conferenceRecords/rec1/participants/p1', 'meet.conferenceRecords.participants.get'],
+        ['GET', '/v2/conferenceRecords/rec1/participants', 'meet.conferenceRecords.participants.list'],
         ['GET', '/v2/conferenceRecords/rec1/recordings', 'meet.conferenceRecords.recordings.list'],
         ['GET', '/v2/conferenceRecords/rec1/transcripts', 'meet.conferenceRecords.transcripts.list'],
         ['GET', '/v2/conferenceRecords/rec1/transcripts/t1/entries', 'meet.conferenceRecords.transcripts.entries.list'],
@@ -33,7 +33,7 @@ test('matches the Meet and Calendar routes the plugin calls to their documented 
 
 test('flags routes missing from the contract', () => {
     assert.equal(contract.match('DELETE', '/v2/spaces/abc'), null);
-    assert.equal(contract.match('GET', '/v2/conferenceRecords/rec1/participants'), null);
+    assert.equal(contract.match('GET', '/v2/conferenceRecords/rec1/participants/p1/participantSessions'), null);
 });
 
 test('accepts a well-formed space and rejects fields Google does not document', () => {

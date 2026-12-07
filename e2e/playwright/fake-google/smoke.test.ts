@@ -211,12 +211,17 @@ test('answers every Meet route the plugin calls, empty and populated, within the
     const entries = (await google(token, 'GET', `/v2/${transcript.name}/entries`)).body.transcriptEntries;
     assert.deepEqual(entries.map((e: Json) => e.text), ['Hello', 'Hi', 'Hey']);
     // Entries name only the participant; the display name is on whichever one user kind is set.
-    const participants = await Promise.all(entries.map(async (e: Json) => (await google(token, 'GET', `/v2/${e.participant}`)).body));
-    assert.deepEqual(participants.map((p: Json) => p.name), entries.map((e: Json) => e.participant));
-    assert.deepEqual(participants.map((p: Json) => Object.keys(p).filter((k) => k.endsWith('User'))), [['signedinUser'], ['anonymousUser'], ['phoneUser']]);
-    assert.deepEqual(participants.map((p: Json) => (p.signedinUser ?? p.anonymousUser ?? p.phoneUser).displayName), ['Participant p1', 'Guest', '+1 555-***-**12']);
-    assert.match(participants[0].signedinUser.user, /^users\//);
-    assert.equal((await google(token, 'GET', `/v2/${record.name}/participants/nobody`)).status, 404);
+    const listedParticipants = (await google(token, 'GET', `/v2/${record.name}/participants`)).body.participants;
+    assert.deepEqual(listedParticipants.map((p: Json) => p.name), entries.map((e: Json) => e.participant));
+    assert.deepEqual(listedParticipants.map((p: Json) => Object.keys(p).filter((k) => k.endsWith('User'))), [['signedinUser'], ['anonymousUser'], ['phoneUser']]);
+    assert.deepEqual(listedParticipants.map((p: Json) => (p.signedinUser ?? p.anonymousUser ?? p.phoneUser).displayName), ['Participant p1', 'Guest', '+1 555-***-**12']);
+    assert.match(listedParticipants[0].signedinUser.user, /^users\//);
+    const firstPage = (await google(token, 'GET', `/v2/${record.name}/participants`, {pageSize: '2'})).body;
+    assert.equal(firstPage.participants.length, 2);
+    const secondPage = (await google(token, 'GET', `/v2/${record.name}/participants`, {pageSize: '2', pageToken: firstPage.nextPageToken})).body;
+    assert.deepEqual(secondPage.participants.map((p: Json) => p.name), [listedParticipants[2].name]);
+    assert.equal(secondPage.nextPageToken, undefined);
+    assert.equal((await google(token, 'GET', '/v2/conferenceRecords/nobody/participants')).status, 404);
 
     assert.deepEqual(await violations(), []);
 });

@@ -346,7 +346,7 @@ const METHOD_SCOPES: Record<string, string[]> = {
     'meet.spaces.get': [SCOPES.created, SCOPES.readonly],
     'meet.conferenceRecords.list': [SCOPES.created, SCOPES.readonly],
     'meet.conferenceRecords.get': [SCOPES.created, SCOPES.readonly],
-    'meet.conferenceRecords.participants.get': [SCOPES.created, SCOPES.readonly],
+    'meet.conferenceRecords.participants.list': [SCOPES.created, SCOPES.readonly],
     'meet.conferenceRecords.recordings.list': [SCOPES.created, SCOPES.readonly],
     'meet.conferenceRecords.transcripts.list': [SCOPES.created, SCOPES.readonly],
     'meet.conferenceRecords.transcripts.entries.list': [SCOPES.created, SCOPES.readonly],
@@ -515,9 +515,16 @@ function route(match: MethodMatch, user: User, scopes: Set<string>, query: URLSe
         const record = conference(p.conferenceRecordsId);
         return record ? {status: 200, body: renderConference(record)} : notFound();
     }
-    case 'meet.conferenceRecords.participants.get': {
-        const participant = conference(p.conferenceRecordsId) && state.participants.get(`conferenceRecords/${p.conferenceRecordsId}/participants/${p.participantsId}`);
-        return participant ? {status: 200, body: renderParticipant(participant)} : notFound();
+    case 'meet.conferenceRecords.participants.list': {
+        const record = conference(p.conferenceRecordsId);
+        if (!record) {
+            return notFound();
+        }
+        const paged = paginate([...state.participants.values()].filter((participant) => participant.name.startsWith(`${record.name}/participants/`)), match, query, 100, 250);
+        if (paged.error) {
+            return paged.error;
+        }
+        return {status: 200, body: listOf('participants', paged.page.map(renderParticipant), paged.nextPageToken)};
     }
     case 'meet.conferenceRecords.recordings.list':
         return artifactList(state.recordings, 'recordings', 'driveDestination');

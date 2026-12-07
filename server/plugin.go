@@ -35,6 +35,9 @@ type Plugin struct {
 
 	configurationLock sync.RWMutex
 	configuration     *configuration
+
+	// speakerLookupAttempts counts, per transcript, the poll cycles that failed to name its speakers.
+	speakerLookupAttempts sync.Map
 }
 
 func (p *Plugin) OnActivate() error {

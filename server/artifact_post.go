@@ -370,37 +370,83 @@ func (p *Plugin) postRecording(channelID, rootPostID string, rec *meetRecording)
 	return nil
 }
 
-// participantNames resolves transcript speakers to display names for one conference, fetching
-// each participant at most once. A failed lookup is cached as an empty name, so the speaker's
-// lines are posted without a name instead of failing the transcript.
+// maxSpeakerLookupAttempts is how many poll cycles a transcript waits for a temporarily failing
+// participant lookup before it is posted without speaker names.
+const maxSpeakerLookupAttempts = 3
+
+// participantNames resolves transcript speakers to display names for one conference. The
+// participants are listed once, on first use, and shared by all of the conference's transcripts.
 type participantNames struct {
-	p     *Plugin
-	token *kvstore.OAuth2Token
-	names map[string]string
+	p          *Plugin
+	token      *kvstore.OAuth2Token
+	conference string
+	loaded     bool
+	loadErr    error
+	names      map[string]string
 }
 
-func (p *Plugin) newParticipantNames(token *kvstore.OAuth2Token) *participantNames {
-	return &participantNames{p: p, token: token, names: map[string]string{}}
+func (p *Plugin) newParticipantNames(token *kvstore.OAuth2Token, conference string) *participantNames {
+	return &participantNames{p: p, token: token, conference: conference}
 }
 
-func (n *participantNames) lookup(participant string) string {
-	if participant == "" {
-		return ""
+// load lists the conference's participants. A failure is remembered for the rest of this poll
+// cycle rather than repeated for every transcript.
+func (n *participantNames) load() error {
+	if !n.loaded {
+		n.loaded = true
+		participants, err := n.p.listParticipants(n.token, n.conference)
+		if err != nil {
+			n.loadErr = err
+		} else {
+			n.names = make(map[string]string, len(participants))
+			for i := range participants {
+				n.names[participants[i].Name] = participants[i].displayName()
+			}
+		}
 	}
-	if name, ok := n.names[participant]; ok {
-		return name
+	return n.loadErr
+}
+
+// namesFor returns the display names of the participants who speak in entries, or the error that
+// stopped them being listed. A speaker Google does not list has no name.
+func (n *participantNames) namesFor(entries []transcriptEntry) (map[string]string, error) {
+	spoken := make(map[string]string)
+	for _, e := range entries {
+		if strings.TrimSpace(e.Text) != "" && e.Participant != "" {
+			spoken[e.Participant] = ""
+		}
 	}
-	name := ""
-	if resolved, err := n.p.getParticipant(n.token, participant); err != nil {
-		n.p.API.LogWarn("Failed to get transcript participant; posting their lines without a name", "participant", participant, "error", err.Error())
-	} else {
-		name = resolved.displayName()
+	if len(spoken) == 0 {
+		return spoken, nil
 	}
-	n.names[participant] = name
-	return name
+	if err := n.load(); err != nil {
+		return nil, err
+	}
+	for participant := range spoken {
+		spoken[participant] = n.names[participant]
+	}
+	return spoken, nil
+}
+
+// shouldRetryTranscript records a failed attempt to name transcript's speakers and reports
+// whether to leave the transcript unposted so the next poll cycle tries again.
+func (p *Plugin) shouldRetryTranscript(transcript string) bool {
+	attempts := 1
+	if v, ok := p.speakerLookupAttempts.Load(transcript); ok {
+		attempts = v.(int) + 1
+	}
+	if attempts >= maxSpeakerLookupAttempts {
+		p.speakerLookupAttempts.Delete(transcript)
+		return false
+	}
+	p.speakerLookupAttempts.Store(transcript, attempts)
+	return true
 }
 
 // postTranscript creates a reply post for a transcript, uploading a .vtt file built from entries.
+// When the speakers' names cannot be fetched because of a temporary error, it returns an error so
+// the transcript is not marked as posted and the next poll cycle retries it; a permanent error, or
+// repeated temporary ones, post the transcript without speaker names.
 func (p *Plugin) postTranscript(token *kvstore.OAuth2Token, speakers *participantNames, channelID, rootPostID string, tr *meetTranscript) error {
 	entries, err := p.listTranscriptEntries(token, tr.Name)
 	if err != nil {
@@ -410,12 +456,14 @@ func (p *Plugin) postTranscript(token *kvstore.OAuth2Token, speakers *participan
 
 	var fileIDs []string
 	if len(entries) > 0 {
-		names := make(map[string]string)
-		for _, e := range entries {
-			if strings.TrimSpace(e.Text) != "" {
-				names[e.Participant] = speakers.lookup(e.Participant)
+		names, namesErr := speakers.namesFor(entries)
+		if namesErr != nil {
+			if isTransientMeetError(namesErr) && p.shouldRetryTranscript(tr.Name) {
+				return fmt.Errorf("failed to list participants of %s; will retry: %w", speakers.conference, namesErr)
 			}
+			p.API.LogWarn("Failed to list transcript participants; posting their lines without names", "transcript", tr.Name, "error", namesErr.Error())
 		}
+		p.speakerLookupAttempts.Delete(tr.Name)
 		content := buildTranscriptText(entries, names)
 		info, appErr := p.API.UploadFile([]byte(content), channelID, "transcript.vtt")
 		if appErr != nil {

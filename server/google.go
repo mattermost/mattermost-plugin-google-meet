@@ -19,6 +19,39 @@ import (
 // ErrInsufficientScopes indicates the token lacks the required OAuth scope.
 var ErrInsufficientScopes = errors.New("insufficient authentication scopes")
 
+// errMeetTransport marks a Meet API request that failed before a complete response was received.
+var errMeetTransport = errors.New("meet API request not completed")
+
+// meetStatusError is a Meet API response with an unexpected HTTP status.
+type meetStatusError struct {
+	Status int
+	Path   string
+	Body   string
+}
+
+func (e *meetStatusError) Error() string {
+	if e.Status == http.StatusNotFound {
+		return "resource not found: " + e.Path
+	}
+	return fmt.Sprintf("meet API status %d for %s: %s", e.Status, e.Path, e.Body)
+}
+
+// isTransientMeetError reports whether a Meet API call may succeed if repeated later: it never
+// got a response, or Google answered 408, 429 or 5xx. A 404, a permission error or any other
+// 4xx will not change on retry.
+func isTransientMeetError(err error) bool {
+	if errors.Is(err, errMeetTransport) {
+		return true
+	}
+	var statusErr *meetStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.Status == http.StatusRequestTimeout ||
+		statusErr.Status == http.StatusTooManyRequests ||
+		statusErr.Status >= http.StatusInternalServerError
+}
+
 // ErrMissingMandatoryScopes indicates the user declined, via Google's granular consent
 // screen, one or more scopes the plugin cannot function without.
 var ErrMissingMandatoryScopes = errors.New("missing mandatory oauth scopes")
@@ -401,7 +434,7 @@ func (p *Plugin) meetGet(token *kvstore.OAuth2Token, path string) ([]byte, error
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w: %w", errMeetTransport, err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil && p.API != nil {
@@ -411,17 +444,14 @@ func (p *Plugin) meetGet(token *kvstore.OAuth2Token, path string) ([]byte, error
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read body: %w", err)
+		return nil, fmt.Errorf("failed to read body: %w: %w", errMeetTransport, err)
 	}
 
 	if resp.StatusCode == http.StatusForbidden && strings.Contains(string(body), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
 		return nil, ErrInsufficientScopes
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("resource not found: %s", path)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("meet API status %d for %s: %s", resp.StatusCode, path, string(body))
+		return nil, &meetStatusError{Status: resp.StatusCode, Path: path, Body: string(body)}
 	}
 
 	return body, nil
@@ -602,18 +632,35 @@ func (p *Plugin) listSmartNotes(token *kvstore.OAuth2Token, conferenceRecordName
 	return all, nil
 }
 
-// getParticipant fetches a conference participant by its resource name
-// (e.g. "conferenceRecords/abc/participants/xyz").
-func (p *Plugin) getParticipant(token *kvstore.OAuth2Token, name string) (*meetParticipant, error) {
-	body, err := p.meetGet(token, "/"+name)
-	if err != nil {
-		return nil, err
+// listParticipants returns every participant of the given conference record.
+func (p *Plugin) listParticipants(token *kvstore.OAuth2Token, conferenceRecordName string) ([]meetParticipant, error) {
+	type listResp struct {
+		Participants  []meetParticipant `json:"participants"`
+		NextPageToken string            `json:"nextPageToken"`
 	}
-	var participant meetParticipant
-	if err := json.Unmarshal(body, &participant); err != nil {
-		return nil, fmt.Errorf("failed to parse participant: %w", err)
+
+	var all []meetParticipant
+	pageToken := ""
+	for {
+		path := "/" + conferenceRecordName + "/participants"
+		if pageToken != "" {
+			path += "?pageToken=" + url.QueryEscape(pageToken)
+		}
+		body, err := p.meetGet(token, path)
+		if err != nil {
+			return nil, err
+		}
+		var resp listResp
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return nil, fmt.Errorf("failed to parse participants: %w", err)
+		}
+		all = append(all, resp.Participants...)
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
 	}
-	return &participant, nil
+	return all, nil
 }
 
 // listTranscriptEntries returns all transcript entries for the given transcript resource name.

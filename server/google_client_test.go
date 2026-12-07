@@ -241,35 +241,72 @@ func TestListTranscriptEntries_Success(t *testing.T) {
 	assert.Equal(t, time.Date(2026, 1, 15, 9, 30, 5, 0, time.UTC), got[0].StartTime)
 }
 
-func TestGetParticipant_DisplayNameByKind(t *testing.T) {
+func TestListParticipants_DisplayNameByKindAcrossPages(t *testing.T) {
 	// Meet API v2 sets exactly one of signedinUser, anonymousUser and phoneUser.
-	participants := map[string]string{
-		"/v2/conferenceRecords/rec1/participants/signedin": `{"name": "conferenceRecords/rec1/participants/signedin", "earliestStartTime": "2026-01-15T09:30:00Z", "signedinUser": {"user": "users/123", "displayName": "Alice Example"}}`,
-		"/v2/conferenceRecords/rec1/participants/anon":     `{"name": "conferenceRecords/rec1/participants/anon", "anonymousUser": {"displayName": "Guest Visitor"}}`,
-		"/v2/conferenceRecords/rec1/participants/phone":    `{"name": "conferenceRecords/rec1/participants/phone", "phoneUser": {"displayName": "+1 555-***-**12"}}`,
-		"/v2/conferenceRecords/rec1/participants/unnamed":  `{"name": "conferenceRecords/rec1/participants/unnamed", "signedinUser": {"user": "users/456"}}`,
-	}
 	withMeetServer(t, func(w http.ResponseWriter, r *http.Request) {
-		body, ok := participants[r.URL.Path]
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
+		assert.Equal(t, "/v2/conferenceRecords/rec1/participants", r.URL.Path)
+		if r.URL.Query().Get("pageToken") == "" {
+			_, _ = w.Write([]byte(`{"participants": [
+				{"name": "conferenceRecords/rec1/participants/signedin", "earliestStartTime": "2026-01-15T09:30:00Z", "signedinUser": {"user": "users/123", "displayName": "Alice Example"}},
+				{"name": "conferenceRecords/rec1/participants/anon", "anonymousUser": {"displayName": "Guest Visitor"}}
+			], "nextPageToken": "page2"}`))
 			return
 		}
-		_, _ = w.Write([]byte(body))
+		assert.Equal(t, "page2", r.URL.Query().Get("pageToken"))
+		_, _ = w.Write([]byte(`{"participants": [
+			{"name": "conferenceRecords/rec1/participants/phone", "phoneUser": {"displayName": "+1 555-***-**12"}},
+			{"name": "conferenceRecords/rec1/participants/unnamed", "signedinUser": {"user": "users/456"}}
+		]}`))
 	})
 
 	p := &Plugin{}
-	for id, want := range map[string]string{"signedin": "Alice Example", "anon": "Guest Visitor", "phone": "+1 555-***-**12", "unnamed": ""} {
-		t.Run(id, func(t *testing.T) {
-			got, err := p.getParticipant(newTestToken(), "conferenceRecords/rec1/participants/"+id)
-			require.NoError(t, err)
-			assert.Equal(t, "conferenceRecords/rec1/participants/"+id, got.Name)
-			assert.Equal(t, want, got.displayName())
-		})
+	got, err := p.listParticipants(newTestToken(), "conferenceRecords/rec1")
+	require.NoError(t, err)
+	names := map[string]string{}
+	for i := range got {
+		names[got[i].Name] = got[i].displayName()
+	}
+	assert.Equal(t, map[string]string{
+		"conferenceRecords/rec1/participants/signedin": "Alice Example",
+		"conferenceRecords/rec1/participants/anon":     "Guest Visitor",
+		"conferenceRecords/rec1/participants/phone":    "+1 555-***-**12",
+		"conferenceRecords/rec1/participants/unnamed":  "",
+	}, names)
+}
+
+func TestIsTransientMeetError(t *testing.T) {
+	for status, want := range map[int]bool{
+		http.StatusNotFound:            false,
+		http.StatusForbidden:           false,
+		http.StatusBadRequest:          false,
+		http.StatusRequestTimeout:      true,
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusServiceUnavailable:  true,
+	} {
+		withMeetServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		_, err := (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
+		require.Error(t, err)
+		assert.Equal(t, want, isTransientMeetError(err), "status %d", status)
 	}
 
-	_, err := p.getParticipant(newTestToken(), "conferenceRecords/rec1/participants/missing")
+	withMeetServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+	})
+	_, err := (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
+	assert.False(t, isTransientMeetError(err))
+
+	origClient := httpClient
+	origURL := googleMeetURL
+	t.Cleanup(func() { httpClient = origClient; googleMeetURL = origURL })
+	server := httptest.NewServer(http.NotFoundHandler())
+	googleMeetURL = server.URL + "/v2"
+	httpClient = server.Client()
+	server.Close()
+	_, err = (&Plugin{}).meetGet(newTestToken(), "/conferenceRecords/rec1/participants")
 	require.Error(t, err)
+	assert.True(t, isTransientMeetError(err), "a request that never got a response is temporary")
 }
 
 func TestBuildTranscriptText(t *testing.T) {
