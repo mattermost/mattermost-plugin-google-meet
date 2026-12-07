@@ -470,7 +470,7 @@ func TestPollConferenceArtifactsRetriesTranscriptWhenParticipantListFailsTempora
 			assert.Empty(t, api.allPosts, "the transcript must wait for the speakers' names")
 			assert.Empty(t, postedTranscripts(t, kv), "the transcript must not be marked as posted")
 
-			p.pollCycle.Add(1)
+			p.startPollCycle()
 			p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 			require.Len(t, api.uploads, 1)
 			assert.Contains(t, string(api.uploads[0]), "Alice Example: Welcome, everyone.")
@@ -501,13 +501,13 @@ func TestPollConferenceArtifactsPostsTranscriptWithoutNamesAfterRepeatedTemporar
 	p, api, kv := speakerTestPoll(t)
 
 	for cycle := 1; cycle < maxSpeakerLookupAttempts; cycle++ {
-		p.pollCycle.Add(1)
+		p.startPollCycle()
 		p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 		assert.Empty(t, api.allPosts, "cycle %d", cycle)
 		assert.Empty(t, postedTranscripts(t, kv), "cycle %d", cycle)
 	}
 
-	p.pollCycle.Add(1)
+	p.startPollCycle()
 	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 	require.Len(t, api.uploads, 1)
 	assert.Equal(t, "WEBVTT\n\n09:30:00.000 --> 09:30:04.000\nWelcome, everyone.\n\n", string(api.uploads[0]))
@@ -520,14 +520,14 @@ func TestPollConferenceArtifactsCountsEachPollCycleOnce(t *testing.T) {
 	p, api, kv := speakerTestPoll(t)
 
 	for cycle := 1; cycle < maxSpeakerLookupAttempts; cycle++ {
-		p.pollCycle.Add(1)
+		p.startPollCycle()
 		p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 		p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 		assert.Empty(t, api.allPosts, "cycle %d", cycle)
 		assert.Empty(t, postedTranscripts(t, kv), "cycle %d", cycle)
 	}
 
-	p.pollCycle.Add(1)
+	p.startPollCycle()
 	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 	require.Len(t, api.uploads, 1)
 	assert.Equal(t, []string{"conferenceRecords/rec1/transcripts/t1"}, postedTranscripts(t, kv))
@@ -538,19 +538,33 @@ func TestPollConferenceArtifactsKeepsExhaustedRetriesUntilTranscriptIsPosted(t *
 	p, api, kv := speakerTestPoll(t)
 
 	for cycle := 1; cycle < maxSpeakerLookupAttempts; cycle++ {
-		p.pollCycle.Add(1)
+		p.startPollCycle()
 		p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 	}
 
 	api.postErr = &model.AppError{Message: "create failed"}
-	p.pollCycle.Add(1)
+	p.startPollCycle()
 	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 	assert.Empty(t, postedTranscripts(t, kv), "the failed post must not be marked as posted")
 
 	api.postErr = nil
-	p.pollCycle.Add(1)
+	p.startPollCycle()
 	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
 	assert.Equal(t, []string{"conferenceRecords/rec1/transcripts/t1"}, postedTranscripts(t, kv), "the transcript must not wait for a fresh retry budget")
 	_, tracked := p.speakerLookupAttempts.Load("conferenceRecords/rec1/transcripts/t1")
 	assert.False(t, tracked, "the retry state is cleared once the transcript is posted")
+}
+
+func TestPollConferenceArtifactsSharesParticipantListAcrossVisitsInACycle(t *testing.T) {
+	calls := speakerTestServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusServiceUnavailable) })
+	p, _, kv := speakerTestPoll(t)
+
+	p.startPollCycle()
+	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+	assert.Equal(t, 1, *calls, "the second visit reuses the first visit's lookup")
+
+	p.startPollCycle()
+	p.pollConferenceArtifacts(kv, newTestToken(), "conferenceRecords/rec1")
+	assert.Equal(t, 2, *calls, "the next cycle looks the participants up again")
 }

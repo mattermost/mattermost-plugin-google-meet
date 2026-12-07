@@ -389,6 +389,13 @@ func (p *Plugin) newParticipantNames(token *kvstore.OAuth2Token, conference stri
 	return &participantNames{p: p, token: token, conference: conference}
 }
 
+// participantNamesFor returns the conference's participantNames shared by every visit to the
+// conference in the current poll cycle.
+func (p *Plugin) participantNamesFor(token *kvstore.OAuth2Token, conference string) *participantNames {
+	names, _ := p.cycleSpeakers.LoadOrStore(conference, p.newParticipantNames(token, conference))
+	return names.(*participantNames)
+}
+
 // load lists the conference's participants. A failure is remembered for the rest of this poll
 // cycle rather than repeated for every transcript.
 func (n *participantNames) load() error {

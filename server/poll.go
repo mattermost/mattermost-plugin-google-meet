@@ -67,6 +67,13 @@ func (p *Plugin) stopPoller() {
 	}
 }
 
+// startPollCycle begins a new poll cycle: failed speaker lookups are counted per cycle and the
+// participants of the previous cycle's conferences are forgotten.
+func (p *Plugin) startPollCycle() {
+	p.pollCycle.Add(1)
+	p.cycleSpeakers.Clear()
+}
+
 // runPollCycle is the work done on each tick. It acquires a distributed mutex
 // so that only one node in an HA cluster processes subscriptions at a time.
 // The EnableConferenceArtifactPosts guard is duplicated here (the goroutine in
@@ -83,7 +90,7 @@ func (p *Plugin) runPollCycle() {
 	}
 	mutex.Lock()
 	defer mutex.Unlock()
-	p.pollCycle.Add(1)
+	p.startPollCycle()
 
 	store := p.getKVStore()
 	if store == nil {
@@ -688,7 +695,7 @@ func (p *Plugin) pollConferenceArtifacts(store kvstore.KVStore, token *kvstore.O
 	if err != nil {
 		p.API.LogWarn("Failed to list transcripts", "conference", confName, "error", err.Error())
 	}
-	speakers := p.newParticipantNames(token, confName)
+	speakers := p.participantNamesFor(token, confName)
 	for i := range transcripts {
 		tr := &transcripts[i]
 		if tr.State != meetStateFileGenerated {

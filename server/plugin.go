@@ -39,6 +39,8 @@ type Plugin struct {
 
 	// pollCycle identifies the current poll cycle so a failure is counted once per cycle.
 	pollCycle atomic.Uint64
+	// cycleSpeakers holds the participantNames of each conference visited in the current poll cycle.
+	cycleSpeakers sync.Map
 	// speakerLookupAttempts holds, per transcript, a speakerLookup for the poll cycles that failed to name its speakers.
 	speakerLookupAttempts sync.Map
 }
