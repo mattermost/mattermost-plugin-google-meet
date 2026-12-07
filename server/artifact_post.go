@@ -428,19 +428,30 @@ func (n *participantNames) namesFor(entries []transcriptEntry) (map[string]strin
 	return spoken, nil
 }
 
+// speakerLookup tracks the poll cycles that failed to name a transcript's speakers.
+type speakerLookup struct {
+	attempts int
+	cycle    uint64
+}
+
 // shouldRetryTranscript records a failed attempt to name transcript's speakers and reports
-// whether to leave the transcript unposted so the next poll cycle tries again.
+// whether to leave the transcript unposted so the next poll cycle tries again. A transcript
+// visited more than once in a cycle counts as one attempt, and the exhausted state is kept
+// until the transcript is posted.
 func (p *Plugin) shouldRetryTranscript(transcript string) bool {
-	attempts := 1
+	cycle := p.pollCycle.Load()
+	lookup := speakerLookup{cycle: cycle}
 	if v, ok := p.speakerLookupAttempts.Load(transcript); ok {
-		attempts = v.(int) + 1
+		lookup = v.(speakerLookup)
+		if lookup.cycle != cycle && lookup.attempts < maxSpeakerLookupAttempts {
+			lookup.attempts++
+			lookup.cycle = cycle
+		}
+	} else {
+		lookup.attempts = 1
 	}
-	if attempts >= maxSpeakerLookupAttempts {
-		p.speakerLookupAttempts.Delete(transcript)
-		return false
-	}
-	p.speakerLookupAttempts.Store(transcript, attempts)
-	return true
+	p.speakerLookupAttempts.Store(transcript, lookup)
+	return lookup.attempts < maxSpeakerLookupAttempts
 }
 
 // postTranscript creates a reply post for a transcript, uploading a .vtt file built from entries.
@@ -463,7 +474,6 @@ func (p *Plugin) postTranscript(token *kvstore.OAuth2Token, speakers *participan
 			}
 			p.API.LogWarn("Failed to list transcript participants; posting their lines without names", "transcript", tr.Name, "error", namesErr.Error())
 		}
-		p.speakerLookupAttempts.Delete(tr.Name)
 		content := buildTranscriptText(entries, names)
 		info, appErr := p.API.UploadFile([]byte(content), channelID, "transcript.vtt")
 		if appErr != nil {
@@ -501,6 +511,7 @@ func (p *Plugin) postTranscript(token *kvstore.OAuth2Token, speakers *participan
 	if appErr != nil {
 		return fmt.Errorf("failed to create transcript post: %w", appErr)
 	}
+	p.speakerLookupAttempts.Delete(tr.Name)
 	return nil
 }
 

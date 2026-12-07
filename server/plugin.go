@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/mux"
 	"github.com/mattermost/mattermost/server/public/model"
@@ -36,7 +37,9 @@ type Plugin struct {
 	configurationLock sync.RWMutex
 	configuration     *configuration
 
-	// speakerLookupAttempts counts, per transcript, the poll cycles that failed to name its speakers.
+	// pollCycle identifies the current poll cycle so a failure is counted once per cycle.
+	pollCycle atomic.Uint64
+	// speakerLookupAttempts holds, per transcript, a speakerLookup for the poll cycles that failed to name its speakers.
 	speakerLookupAttempts sync.Map
 }
 

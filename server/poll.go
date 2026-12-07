@@ -83,6 +83,7 @@ func (p *Plugin) runPollCycle() {
 	}
 	mutex.Lock()
 	defer mutex.Unlock()
+	p.pollCycle.Add(1)
 
 	store := p.getKVStore()
 	if store == nil {
